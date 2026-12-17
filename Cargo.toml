@@ -1,0 +1,43 @@
+[package]
+name = "protractor-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "On-screen protractor / compass for reading headings off north-up maps"
+repository = "https://github.com/MonkeeSage/protractor-rs"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "protractor"
+path = "src/main.rs"
+
+[dependencies]
+# No default features: the app brings its own font, and needs no clipboard,
+# accessibility tree or wgpu.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11"] }
+resvg = { version = "0.51", default-features = false }
+
+# Only here to turn on features of the version eframe uses. Loading libwayland
+# at run time keeps the binary working on systems without it, and means it isn't
+# needed to build. The titlebar is for compositors that don't draw one, like
+# GNOME's.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
+
+[dev-dependencies]
+ttf-parser = "0.25" # for examples/gendial.rs
+
+[[example]]
+name = "gendial"
+test = true
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
+
+# Drawing the dial is slow without optimization.
+[profile.dev.package."*"]
+opt-level = 2
