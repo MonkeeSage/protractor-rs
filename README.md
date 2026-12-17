@@ -1,4 +1,4 @@
-Simple on-screen protractor / compass written in [Rust](https://www.rust-lang.org) with [egui](https://github.com/emilk/egui). It is meant to sit on top of map images oriented North, to determine headings from lines of sight. The window is transparent and stays above other windows (on Wayland, this [takes an extra step](#staying-on-top-on-wayland)).
+Simple on-screen protractor / compass written in [Rust](https://www.rust-lang.org) with [egui](https://github.com/emilk/egui). It is meant to sit on top of maps, to determine headings from lines of sight. The dial can be turned to line up with maps that aren't oriented North. The window is transparent and stays above other windows (on Wayland, this [takes an extra step](#staying-on-top-on-wayland)).
 
 ![Screenshot](screenshot.png)
 
@@ -7,13 +7,17 @@ Put the center of the dial on your position and point the mouse at a target. The
 | Input           | Action                                       |
 | --------------- | -------------------------------------------- |
 | s or left click | Freeze / unfreeze the heading line           |
+| Right drag      | Turn the dial                                |
+| n               | Turn the dial back to north-up               |
 | Minus (-)       | Decrease dial opacity (hold to keep going)   |
 | Equal (=)       | Increase dial opacity (hold to keep going)   |
 | Zero (0)        | Reset dial opacity to 50%                    |
 | d               | Toggle window decorations / titlebar         |
 | Escape or q     | Exit the program                             |
 
-The minus, plus and zero keys on the numeric keypad work too. Drag the titlebar to move the window, and the window borders to resize it.
+To read headings off a map that isn't north-up, drag the dial with the right mouse button until its north lines up with the map's. The box then shows the heading on the turned dial. While you turn it, the heading line hides, unless it is frozen: then it stays put and the box follows the dial.
+
+The line of text along the bottom of the window lists the keys, and fades with the dial. The minus, plus and zero keys on the numeric keypad work too. Drag the titlebar to move the window, and the window borders to resize it.
 
 ## Building
 

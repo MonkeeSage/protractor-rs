@@ -3,7 +3,7 @@ name = "protractor-rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "On-screen protractor / compass for reading headings off north-up maps"
+description = "On-screen protractor / compass for reading headings off maps"
 repository = "https://github.com/MonkeeSage/protractor-rs"
 license = "MIT"
 publish = false
@@ -17,6 +17,7 @@ path = "src/main.rs"
 # accessibility tree or wgpu.
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11"] }
 resvg = { version = "0.51", default-features = false }
+ttf-parser = "0.25" # for the status line, and for examples/gendial.rs
 
 # Only here to turn on features of the version eframe uses. Loading libwayland
 # at run time keeps the binary working on systems without it, and means it isn't
@@ -24,9 +25,6 @@ resvg = { version = "0.51", default-features = false }
 # GNOME's.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
-
-[dev-dependencies]
-ttf-parser = "0.25" # for examples/gendial.rs
 
 [[example]]
 name = "gendial"
