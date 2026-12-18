@@ -1,0 +1,166 @@
+# Builds release binaries when a version tag (v1.2.3) is pushed, and publishes
+# them in a GitHub release, with one text file holding the licenses. Run it by
+# hand from the Actions tab to build them without making a release; they are
+# then kept as artifacts of the run.
+#
+# The files are uploaded as they are, not zipped, so that the artifacts of a
+# run download as the binaries themselves. Each artifact takes its file's name.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Check version, gather licenses
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: version
+        name: Read the version from Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      # The binaries embed the Go fonts, whose license asks that it go along
+      # with them.
+      - name: Gather licenses
+        run: |
+          {
+            echo "protractor is licensed under the MIT license:"
+            echo
+            cat LICENSE
+            echo
+            echo
+            echo "protractor contains the Go fonts, which are licensed as follows."
+            echo
+            cat fonts/README
+          } > "protractor-v${{ steps.version.outputs.version }}-licenses.txt"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: protractor-v${{ steps.version.outputs.version }}-licenses.txt
+          archive: false
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds link against glibc 2.28 (2018), so that they run on
+          # older distributions than the runner's.
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-24.04
+            targets: aarch64-unknown-linux-gnu
+          - name: windows-x86_64
+            os: windows-2025
+            targets: x86_64-pc-windows-msvc
+            ext: .exe
+          # One binary for both Intel and Apple Silicon.
+          - name: macos-universal
+            os: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+    env:
+      BIN: protractor-v${{ needs.prepare.outputs.version }}-${{ matrix.name }}${{ matrix.ext }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+
+      - if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.1
+
+      # 0.23.0 or later is needed with Rust 1.98 and later on aarch64, which
+      # pass zig a linker flag it doesn't know (cargo-zigbuild#451).
+      - if: runner.os == 'Linux'
+        name: Install cargo-zigbuild
+        run: cargo install --locked cargo-zigbuild@0.25.0
+
+      - if: runner.os == 'Linux'
+        name: Build
+        run: |
+          cargo zigbuild --locked --release --target ${{ matrix.targets }}.2.28
+          cp target/${{ matrix.targets }}/release/protractor "$BIN"
+
+      # Link the C runtime statically, so that the program doesn't need the
+      # Visual C++ redistributable.
+      - if: runner.os == 'Windows'
+        name: Build
+        shell: bash
+        env:
+          RUSTFLAGS: -Ctarget-feature=+crt-static
+        run: |
+          cargo build --locked --release --target ${{ matrix.targets }}
+          cp target/${{ matrix.targets }}/release/protractor.exe "$BIN"
+
+      - if: runner.os == 'macOS'
+        name: Build
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+          lipo -create -output "$BIN" \
+            target/aarch64-apple-darwin/release/protractor \
+            target/x86_64-apple-darwin/release/protractor
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.BIN }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      # Gather the files in one place, however the download laid them out.
+      - name: Checksums
+        run: |
+          mkdir release
+          find dist -type f -exec mv -t release {} +
+          cd release
+          sha256sum * > SHA256SUMS
+          ls -l
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME"
