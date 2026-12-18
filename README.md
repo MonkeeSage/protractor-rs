@@ -19,6 +19,30 @@ To read headings off a map that isn't north-up, drag the dial with the right mou
 
 The line of text along the bottom of the window lists the keys, and fades with the dial. The minus, plus and zero keys on the numeric keypad work too. Drag the titlebar to move the window, and the window borders to resize it.
 
+## Downloading
+
+Ready-made programs for linux (x86_64 and arm64), windows (x86_64) and mac (Intel and Apple Silicon in one file) are on the [releases page](https://github.com/MonkeeSage/protractor-rs/releases). Each is a single file that can be put anywhere and run; there is nothing to install. The licenses file next to them holds the license of the program and of the fonts built into it. They are built from the tagged source by a GitHub Actions workflow, [`release.yml`](.github/workflows/release.yml), which also lists their SHA-256 checksums in `SHA256SUMS`.
+
+The programs aren't signed, so the first run takes an extra step:
+
+- **Linux:** make the file executable, then run it. It needs glibc 2.28 or later and OpenGL.
+
+  ```shell
+  chmod +x protractor-*-linux-*
+  ./protractor-*-linux-*
+  ```
+
+- **Windows:** if SmartScreen says "Windows protected your PC", click "More info", then "Run anyway".
+
+- **Mac:** make the file executable and clear the quarantine flag that downloads get, or macOS will refuse to open it:
+
+  ```shell
+  chmod +x protractor-*-macos-universal
+  xattr -d com.apple.quarantine protractor-*-macos-universal
+  ```
+
+  Instead of `xattr`, you can try to open it once, then allow it under System Settings > Privacy & Security.
+
 ## Building
 
 Install Rust 1.95 or later, then:
