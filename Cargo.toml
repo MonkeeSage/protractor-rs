@@ -13,11 +13,26 @@ name = "protractor"
 path = "src/main.rs"
 
 [dependencies]
-# No default features: the app brings its own font, and needs no clipboard,
-# accessibility tree or wgpu.
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11"] }
 resvg = { version = "0.51", default-features = false }
-ttf-parser = "0.25" # for the status line, and for examples/gendial.rs
+ttf-parser = "0.25" # for the text, and for examples/gendial.rs
+
+# Transparent windows through the GPU, as eframe makes them, come out black with
+# some Windows graphics drivers, so on Windows the program makes a layered
+# window itself, which Windows composites without the GPU driver.
+[target.'cfg(not(windows))'.dependencies]
+# No default features: the program draws everything itself, and needs no fonts,
+# clipboard, accessibility tree or wgpu.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # Only here to turn on features of the version eframe uses. Loading libwayland
 # at run time keeps the binary working on systems without it, and means it isn't

@@ -4,8 +4,10 @@
 //! dial's opacity. Faded with egui, the white outline would show through the
 //! black letters, which are drawn over it.
 
-use resvg::tiny_skia::{self, FillRule, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
-use ttf_parser::{Face, FaceParsingError, GlyphId, OutlineBuilder};
+use resvg::tiny_skia::{self, FillRule, LineJoin, Paint, Pixmap, Stroke, Transform};
+use ttf_parser::FaceParsingError;
+
+use crate::text::Font;
 
 /// Height of the strip of the window the text takes, in points.
 pub const HEIGHT: f32 = 22.0;
@@ -24,32 +26,19 @@ const MARGIN: f32 = 6.0;
 const OUTLINE: f32 = 1.0;
 
 pub struct StatusLine {
-    face: Face<'static>,
+    font: Font,
 }
 
 impl StatusLine {
     pub fn new(font: &'static [u8]) -> Result<Self, FaceParsingError> {
         Ok(Self {
-            face: Face::parse(font, 0)?,
+            font: Font::new(font)?,
         })
-    }
-
-    fn glyph(&self, c: char) -> GlyphId {
-        self.face.glyph_index(c).unwrap_or(GlyphId(0)) // the font's "missing" glyph
-    }
-
-    /// Returns the factor from font units to pixels for a font size in pixels.
-    fn units(&self, size: f32) -> f32 {
-        size / f32::from(self.face.units_per_em())
-    }
-
-    fn advance(&self, c: char) -> f32 {
-        f32::from(self.face.glyph_hor_advance(self.glyph(c)).unwrap_or(0))
     }
 
     /// Returns the width of `text` in pixels at a font size in pixels.
     fn width(&self, text: &str, size: f32) -> f32 {
-        text.chars().map(|c| self.advance(c)).sum::<f32>() * self.units(size)
+        self.font.width(text, size)
     }
 
     /// Returns what to show in `room` pixels at the given display scale, and the
@@ -87,21 +76,12 @@ impl StatusLine {
     pub fn render(&self, width: u32, height: u32, scale: f32) -> Pixmap {
         let mut pixmap = Pixmap::new(width.max(1), height.max(1)).expect("size is in range");
         let (text, size) = self.fit(width as f32 - 2.0 * MARGIN * scale, scale);
-        let units = self.units(size);
-        let cap_height = f32::from(self.face.capital_height().unwrap_or(0)) * units;
+        let cap_height = self.font.cap_height(size);
 
         // Starting on whole pixels keeps the letters as sharp as they can be.
-        let mut outline = Outline {
-            path: PathBuilder::new(),
-            x: ((width as f32 - self.width(&text, size)) / 2.0).round(),
-            baseline: ((height as f32 + cap_height) / 2.0).round(),
-            units,
-        };
-        for c in text.chars() {
-            self.face.outline_glyph(self.glyph(c), &mut outline);
-            outline.x += self.advance(c) * units;
-        }
-        let Some(path) = outline.path.finish() else {
+        let x = ((width as f32 - self.width(&text, size)) / 2.0).round();
+        let baseline = ((height as f32 + cap_height) / 2.0).round();
+        let Some(path) = self.font.path(&text, size, x, baseline) else {
             return pixmap;
         };
 
@@ -125,45 +105,6 @@ impl StatusLine {
     }
 }
 
-/// Collects glyph outlines into a path, placing each glyph at `x` on the
-/// baseline.
-struct Outline {
-    path: PathBuilder,
-    x: f32,
-    baseline: f32,
-    units: f32, // pixels per font unit
-}
-
-impl Outline {
-    /// Converts a point in font units, with y growing upward, to pixels.
-    fn point(&self, x: f32, y: f32) -> (f32, f32) {
-        (self.x + x * self.units, self.baseline - y * self.units)
-    }
-}
-
-impl OutlineBuilder for Outline {
-    fn move_to(&mut self, x: f32, y: f32) {
-        let (x, y) = self.point(x, y);
-        self.path.move_to(x, y);
-    }
-    fn line_to(&mut self, x: f32, y: f32) {
-        let (x, y) = self.point(x, y);
-        self.path.line_to(x, y);
-    }
-    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
-        let ((x1, y1), (x, y)) = (self.point(x1, y1), self.point(x, y));
-        self.path.quad_to(x1, y1, x, y);
-    }
-    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
-        let (x1, y1) = self.point(x1, y1);
-        let ((x2, y2), (x, y)) = (self.point(x2, y2), self.point(x, y));
-        self.path.cubic_to(x1, y1, x2, y2, x, y);
-    }
-    fn close(&mut self) {
-        self.path.close();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,7 +117,7 @@ mod tests {
     fn font_has_every_character() {
         let status = status_line();
         for c in TEXT.chars().chain(['…']) {
-            assert_ne!(status.glyph(c), GlyphId(0), "{c:?}");
+            assert_ne!(status.font.glyph(c), ttf_parser::GlyphId(0), "{c:?}");
         }
     }
 

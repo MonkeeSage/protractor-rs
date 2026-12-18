@@ -1,4 +1,4 @@
-Simple on-screen protractor / compass written in [Rust](https://www.rust-lang.org) with [egui](https://github.com/emilk/egui). It is meant to sit on top of maps, to determine headings from lines of sight. The dial can be turned to line up with maps that aren't oriented North. The window is transparent and stays above other windows (on Wayland, this [takes an extra step](#staying-on-top-on-wayland)).
+Simple on-screen protractor / compass written in [Rust](https://www.rust-lang.org). It draws its window itself, with [resvg](https://github.com/linebender/resvg), and shows it with [egui](https://github.com/emilk/egui) on linux and mac, and as a layered window on windows. It is meant to sit on top of maps, to determine headings from lines of sight. The dial can be turned to line up with maps that aren't oriented North. The window is transparent and stays above other windows (on Wayland, this [takes an extra step](#staying-on-top-on-wayland)).
 
 ![Screenshot](screenshot.png)
 
@@ -56,6 +56,8 @@ cargo build --release
 The program will be `target/release/protractor` on linux and mac, and `target\release\protractor.exe` on windows. It is a single file that can be copied anywhere. `cargo install --path .` puts it in `~/.cargo/bin` instead.
 
 On linux, it runs natively on Wayland, and uses X11 when there is no Wayland session. It needs OpenGL. So far it has only been tested on linux, apart from a quick try of the windows version in Wine. The mac version has not been tried.
+
+On windows, a window drawn through the GPU comes out black instead of transparent with some graphics drivers ([egui#4451](https://github.com/emilk/egui/issues/4451)), so there the program makes a layered window instead, which windows composites without the graphics driver. Windows draws no titlebar for such a window, so the program draws its own.
 
 ### Cross-compiling
 

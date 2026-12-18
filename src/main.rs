@@ -1,21 +1,33 @@
 //! Protractor is an on-screen protractor / compass for reading headings off
 //! maps.
+//!
+//! The whole window is drawn here, on the CPU, into one image with an alpha
+//! channel. How it gets onto the screen depends on the system: on Windows a
+//! layered window (see `win.rs`), which every Windows composites the same way;
+//! elsewhere eframe (see `gui.rs`), whose transparent windows work there.
 
 #![windows_subsystem = "windows"] // no console window
 
-use std::sync::Arc;
+use resvg::tiny_skia::{
+    ColorU8, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
+};
+use resvg::usvg;
 
-use eframe::egui;
-use egui::{Color32, Event, Key, Pos2, Rect, Stroke, Vec2, ViewportCommand, pos2, vec2};
-use resvg::{tiny_skia, usvg};
-
+#[cfg(not(windows))]
+mod gui;
 mod status;
+mod text;
+#[cfg(windows)]
+mod win;
 
 const DIAL_SVG: &str = include_str!("../dial.svg");
 const BOLD_FONT: &[u8] = include_bytes!("../fonts/Go-Bold.ttf");
 const MEDIUM_FONT: &[u8] = include_bytes!("../fonts/Go-Medium.ttf");
 
-/// Size of the dial when the program starts, and the least it can be.
+const TITLE: &str = "Screen Protractor";
+
+/// Size of the dial when the program starts, and the least it can be, in
+/// points.
 const INITIAL_SIZE: f32 = 650.0;
 const MIN_SIZE: f32 = 200.0;
 
@@ -25,7 +37,28 @@ const MIN_OPACITY: u8 = 10;
 const MAX_OPACITY: u8 = 100;
 const OPACITY_STEP: u8 = 10;
 
-const POINTER_COLOR: Color32 = Color32::from_rgb(230, 41, 55);
+const POINTER_COLOR: ColorU8 = rgb(230, 41, 55);
+/// Width of the heading line, in points.
+const POINTER_WIDTH: f32 = 1.5;
+
+// The title bar drawn on systems that draw none for a transparent window. Sizes
+// are in points.
+const TITLE_HEIGHT: f32 = 30.0;
+const TITLE_FONT_SIZE: f32 = 12.0;
+const TITLE_MARGIN: f32 = 10.0;
+const CLOSE_WIDTH: f32 = 46.0;
+/// Size of the cross on the close button.
+const CLOSE_CROSS: f32 = 10.0;
+const TITLE_BACKGROUND: ColorU8 = rgb(243, 243, 243);
+const TITLE_TEXT: ColorU8 = rgb(30, 30, 30);
+const CLOSE_HOT: ColorU8 = rgb(196, 43, 28);
+
+const WHITE: ColorU8 = rgb(255, 255, 255);
+const BLACK: ColorU8 = rgb(0, 0, 0);
+
+const fn rgb(r: u8, g: u8, b: u8) -> ColorU8 {
+    ColorU8::from_rgba(r, g, b, 255)
+}
 
 fn load_dial() -> Result<usvg::Tree, usvg::Error> {
     usvg::Tree::from_str(
@@ -37,20 +70,31 @@ fn load_dial() -> Result<usvg::Tree, usvg::Error> {
 
 /// Rasterizes the dial into a `size` x `size` image, turned clockwise by
 /// `rotation` degrees.
-fn render_dial(tree: &usvg::Tree, size: u32, rotation: f32) -> tiny_skia::Pixmap {
-    let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("dial size is in range");
+fn render_dial(tree: &usvg::Tree, size: u32, rotation: f32) -> Pixmap {
+    let mut pixmap = Pixmap::new(size, size).expect("dial size is in range");
     let view = tree.size().width();
     let scale = size as f32 / view;
-    let transform = tiny_skia::Transform::from_rotate_at(rotation, view / 2.0, view / 2.0)
-        .post_scale(scale, scale);
+    let transform =
+        Transform::from_rotate_at(rotation, view / 2.0, view / 2.0).post_scale(scale, scale);
     resvg::render(tree, transform, &mut pixmap.as_mut());
     pixmap
 }
 
-/// Returns the compass heading in degrees, in [0, 360), of an offset from the
-/// dial's center, where y grows downward.
-fn heading(offset: Vec2) -> f32 {
-    let deg = offset.x.atan2(-offset.y).to_degrees();
+/// A position in the window, in pixels from its top left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+pub const fn point(x: f32, y: f32) -> Point {
+    Point { x, y }
+}
+
+/// Returns the compass heading in degrees, in [0, 360), of `pos` as seen from
+/// `center`, where y grows downward.
+fn heading(pos: Point, center: Point) -> f32 {
+    let deg = (pos.x - center.x).atan2(center.y - pos.y).to_degrees();
     deg.rem_euclid(360.0)
 }
 
@@ -59,7 +103,54 @@ fn heading_label(deg: f32) -> String {
     format!("{}°", deg.round() as i32 % 360)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button {
+    Primary,
+    Secondary,
+}
+
+/// The keys the program responds to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Key {
+    Minus,
+    /// Also the key with = on it.
+    Plus,
+    Zero,
+    N,
+    S,
+    D,
+    Q,
+    Escape,
+}
+
+/// Input from the user, in the form the window system shells hand it over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Input {
+    PointerMoved(Point),
+    Button {
+        button: Button,
+        pressed: bool,
+        pos: Point,
+    },
+    /// The window stopped getting input, so a button may be let go elsewhere.
+    FocusLost,
+    /// A key went down. `repeat` is set when it went down by being held.
+    Key {
+        key: Key,
+        repeat: bool,
+    },
+}
+
+/// What the window has to do in response to input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    /// Show or hide the title bar and borders.
+    Decorations(bool),
+    Close,
+}
+
 /// What the user controls, apart from the window itself.
+#[derive(Clone, Debug, PartialEq)]
 struct State {
     opacity: u8,
     /// Direction of the heading line on the screen, clockwise from up.
@@ -90,9 +181,9 @@ impl Default for State {
 impl State {
     /// Turns the heading line toward `pos`, unless it is frozen or the dial is
     /// being turned.
-    fn point_at(&mut self, pos: Pos2, center: Pos2) {
+    fn point_at(&mut self, pos: Point, center: Point) {
         if !self.frozen && self.grip.is_none() && pos != center {
-            self.heading = heading(pos - center);
+            self.heading = heading(pos, center);
         }
     }
 
@@ -109,11 +200,11 @@ impl State {
 
     /// Starts or continues turning the dial so that the point under the pointer
     /// stays there.
-    fn turn(&mut self, pos: Pos2, center: Pos2) {
+    fn turn(&mut self, pos: Point, center: Point) {
         if pos == center {
             return;
         }
-        let angle = heading(pos - center);
+        let angle = heading(pos, center);
         match self.grip {
             Some(grip) => self.rotation = (angle - grip).rem_euclid(360.0),
             None => self.grip = Some(angle - self.rotation),
@@ -122,20 +213,19 @@ impl State {
 
     /// Updates the state for one input event. Returns what the window has to do
     /// in response, if anything.
-    fn handle(&mut self, event: &Event, center: Pos2) -> Option<ViewportCommand> {
-        match *event {
-            Event::PointerMoved(pos) if self.grip.is_some() => self.turn(pos, center),
-            Event::PointerMoved(pos) => self.point_at(pos, center),
-            Event::PointerButton {
-                button: egui::PointerButton::Primary,
+    fn handle(&mut self, input: Input, center: Point) -> Option<Command> {
+        match input {
+            Input::PointerMoved(pos) if self.grip.is_some() => self.turn(pos, center),
+            Input::PointerMoved(pos) => self.point_at(pos, center),
+            Input::Button {
+                button: Button::Primary,
                 pressed: true,
                 ..
             } => self.frozen = !self.frozen,
-            Event::PointerButton {
-                button: egui::PointerButton::Secondary,
+            Input::Button {
+                button: Button::Secondary,
                 pressed,
                 pos,
-                ..
             } => {
                 if pressed {
                     self.turn(pos, center);
@@ -143,23 +233,17 @@ impl State {
                     self.grip = None;
                 }
             }
-            // The button may be let go elsewhere.
-            Event::WindowFocused(false) => self.grip = None,
-            Event::Key {
-                key,
-                pressed: true,
-                repeat,
-                ..
-            } => match key {
+            Input::FocusLost => self.grip = None,
+            Input::Key { key, repeat } => match key {
                 // These repeat while held down.
                 Key::Minus => {
                     self.opacity = self.opacity.saturating_sub(OPACITY_STEP).max(MIN_OPACITY);
                 }
-                Key::Equals | Key::Plus => {
+                Key::Plus => {
                     self.opacity = (self.opacity + OPACITY_STEP).min(MAX_OPACITY);
                 }
                 _ if repeat => {}
-                Key::Num0 => self.opacity = DEFAULT_OPACITY,
+                Key::Zero => self.opacity = DEFAULT_OPACITY,
                 Key::N => {
                     self.rotation = 0.0;
                     self.grip = None;
@@ -167,241 +251,427 @@ impl State {
                 Key::S => self.frozen = !self.frozen,
                 Key::D => {
                     self.decorated = !self.decorated;
-                    return Some(ViewportCommand::Decorations(self.decorated));
+                    return Some(Command::Decorations(self.decorated));
                 }
-                Key::Q | Key::Escape => return Some(ViewportCommand::Close),
-                _ => {}
+                Key::Q | Key::Escape => return Some(Command::Close),
             },
-            _ => {}
+            Input::Button { .. } => {}
         }
         None
     }
 }
 
-struct App {
-    state: State,
-    dial: usvg::Tree,
-    /// The dial at its current size and rotation.
-    texture: Option<(egui::TextureHandle, f32)>,
-    status: status::StatusLine,
-    /// The status line at its current size, and the display scale it is for.
-    status_texture: Option<(egui::TextureHandle, f32)>,
+/// A rectangle in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Area {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
 }
 
-impl App {
-    fn new(ctx: &egui::Context) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut fonts = egui::FontDefinitions::empty();
-        let font = Arc::new(egui::FontData::from_static(BOLD_FONT));
-        fonts.font_data.insert("Go Bold".to_owned(), font);
-        for names in fonts.families.values_mut() {
-            names.push("Go Bold".to_owned());
-        }
-        ctx.set_fonts(fonts);
-        // Ctrl with plus, minus and zero would scale the readout.
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+impl Area {
+    fn width(&self) -> f32 {
+        self.right - self.left
+    }
 
-        Ok(Self {
-            state: State::default(),
-            dial: load_dial()?,
-            texture: None,
-            status: status::StatusLine::new(MEDIUM_FONT)?,
-            status_texture: None,
+    fn height(&self) -> f32 {
+        self.bottom - self.top
+    }
+
+    fn center(&self) -> Point {
+        point(
+            (self.left + self.right) / 2.0,
+            (self.top + self.bottom) / 2.0,
+        )
+    }
+
+    pub fn contains(&self, pos: Point) -> bool {
+        (self.left..self.right).contains(&pos.x) && (self.top..self.bottom).contains(&pos.y)
+    }
+
+    fn rect(&self) -> Option<Rect> {
+        Rect::from_ltrb(self.left, self.top, self.right, self.bottom)
+    }
+}
+
+/// Where things go in a window of a given size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    /// The window's size in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// Pixels per point.
+    pub scale: f32,
+    /// Whether the window has the title bar drawn here.
+    pub title_bar: bool,
+}
+
+impl Layout {
+    /// Converts points to whole pixels.
+    pub fn pixels(&self, points: f32) -> f32 {
+        (points * self.scale).round()
+    }
+
+    pub fn title_bar_height(&self) -> f32 {
+        if self.title_bar {
+            self.pixels(TITLE_HEIGHT)
+        } else {
+            0.0
+        }
+    }
+
+    /// The title bar, if there is one.
+    pub fn title_area(&self) -> Option<Area> {
+        self.title_bar.then(|| Area {
+            left: 0.0,
+            top: 0.0,
+            right: self.width as f32,
+            bottom: self.title_bar_height(),
         })
     }
 
-    /// Returns the dial as a texture of `size` x `size` physical pixels.
-    ///
-    /// Rotating the texture instead of drawing the dial anew would blur it.
-    /// Drawing takes a few milliseconds, which is fast enough to do while the
-    /// dial turns.
-    fn dial_texture(&mut self, ctx: &egui::Context, size: u32) -> egui::TextureId {
-        let side = size as usize;
-        let rotation = self.state.rotation;
-        if let Some((texture, _)) = self
-            .texture
-            .as_ref()
-            .filter(|(t, r)| t.resolution() == [side, side] && *r == rotation)
-        {
-            return texture.id();
-        }
-        let pixmap = render_dial(&self.dial, size, rotation);
-        let image = egui::ColorImage::from_rgba_premultiplied([side, side], pixmap.data());
-        let texture = ctx.load_texture("dial", image, egui::TextureOptions::NEAREST);
-        self.texture.insert((texture, rotation)).0.id()
+    /// The close button on the title bar, if there is one.
+    pub fn close_button(&self) -> Option<Area> {
+        self.title_area().map(|bar| Area {
+            left: bar.right - self.pixels(CLOSE_WIDTH),
+            ..bar
+        })
     }
 
-    /// Draws the dial as large as it fits in `area`, which starts at the
-    /// window's top left corner.
-    fn draw_dial(&mut self, painter: &egui::Painter, area: Rect) {
-        // Whole physical pixels keep the dial sharp.
-        let scale = painter.ctx().pixels_per_point();
-        let pixels = (area.size() * scale).round();
-        let side = pixels.min_elem().max(1.0);
-        let corner = area.min + ((pixels - Vec2::splat(side)) / 2.0).floor() / scale;
+    /// The strip along the bottom with the list of keys.
+    fn status_area(&self) -> Area {
+        let height = self.height as f32;
+        Area {
+            left: 0.0,
+            top: (height - self.pixels(status::HEIGHT)).max(self.title_bar_height()),
+            right: self.width as f32,
+            bottom: height,
+        }
+    }
 
-        painter.image(
-            self.dial_texture(painter.ctx(), side as u32),
-            Rect::from_min_size(corner, Vec2::splat(side / scale)),
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            self.fade(),
+    /// Everything between the title bar and the status line, which the dial
+    /// gets.
+    fn dial_area(&self) -> Area {
+        Area {
+            left: 0.0,
+            top: self.title_bar_height(),
+            right: self.width as f32,
+            bottom: self.status_area().top,
+        }
+    }
+
+    /// The dial's center, which headings are measured from.
+    pub fn center(&self) -> Point {
+        self.dial_area().center()
+    }
+}
+
+/// The program, apart from the window: what the user controls and drawing it.
+pub struct App {
+    state: State,
+    dial: usvg::Tree,
+    /// The dial at its current size and rotation.
+    dial_image: Option<(u32, f32, Pixmap)>,
+    status: status::StatusLine,
+    /// The status line at its current size and display scale.
+    status_image: Option<(u32, u32, f32, Pixmap)>,
+    bold: text::Font,
+    medium: text::Font,
+    /// Whether the title bar is drawn here instead of by the system.
+    draws_title_bar: bool,
+    /// Whether the pointer is over the close button.
+    pub close_hot: bool,
+    /// What the last frame drawn showed.
+    last_frame: Option<(Layout, State, bool)>,
+    frame: Option<Pixmap>,
+}
+
+impl App {
+    fn new(draws_title_bar: bool) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self {
+            state: State::default(),
+            dial: load_dial()?,
+            dial_image: None,
+            status: status::StatusLine::new(MEDIUM_FONT)?,
+            status_image: None,
+            bold: text::Font::new(BOLD_FONT)?,
+            medium: text::Font::new(MEDIUM_FONT)?,
+            draws_title_bar,
+            close_hot: false,
+            last_frame: None,
+            frame: None,
+        })
+    }
+
+    /// Returns where things go in a window of `width` x `height` pixels, at
+    /// `scale` pixels per point.
+    pub fn layout(&self, width: u32, height: u32, scale: f32) -> Layout {
+        Layout {
+            width,
+            height,
+            scale,
+            title_bar: self.draws_title_bar && self.state.decorated,
+        }
+    }
+
+    /// Makes the next `render` draw a frame even if nothing changed.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn forget_frame(&mut self) {
+        self.last_frame = None;
+    }
+
+    /// Updates the state for one input event. Returns what the window has to do
+    /// in response, if anything.
+    pub fn handle(&mut self, input: Input, layout: Layout) -> Option<Command> {
+        self.state.handle(input, layout.center())
+    }
+
+    /// Turns the heading line toward `pos`, which is where the pointer is.
+    /// Unfreezing and resizing change the heading without the pointer moving.
+    pub fn point_at(&mut self, pos: Point, layout: Layout) {
+        self.state.point_at(pos, layout.center());
+    }
+
+    /// Draws the window, premultiplied RGBA. Returns `None` if it would look the
+    /// same as when last drawn.
+    pub fn render(&mut self, layout: Layout) -> Option<&Pixmap> {
+        let key = (layout, self.state.clone(), self.close_hot);
+        if self.last_frame.as_ref() == Some(&key) {
+            return None;
+        }
+        self.last_frame = Some(key);
+
+        let mut frame = Pixmap::new(layout.width.max(1), layout.height.max(1))
+            .expect("window size is in range");
+        self.draw_dial(&mut frame, layout);
+        if self.state.shows_heading() {
+            self.draw_pointer(&mut frame, layout);
+            self.draw_readout(&mut frame, layout);
+        }
+        self.draw_status_line(&mut frame, layout);
+        if layout.title_bar {
+            self.draw_title_bar(&mut frame, layout);
+        }
+        Some(self.frame.insert(frame))
+    }
+
+    /// Returns how to draw an image faded to the opacity the user chose.
+    fn fade(&self) -> PixmapPaint {
+        PixmapPaint {
+            opacity: f32::from(self.state.opacity) / 100.0,
+            ..PixmapPaint::default() // nearest neighbor: images are drawn 1:1
+        }
+    }
+
+    /// Draws the dial as large as it fits in its area, on whole pixels to keep
+    /// it sharp.
+    ///
+    /// Rotating an image of the dial instead of drawing it anew would blur it.
+    /// Drawing takes a few milliseconds, which is fast enough to do while the
+    /// dial turns.
+    fn draw_dial(&mut self, frame: &mut Pixmap, layout: Layout) {
+        let area = layout.dial_area();
+        let side = area.width().min(area.height()).floor();
+        if side < 1.0 {
+            return;
+        }
+        let side_px = side as u32;
+        let rotation = self.state.rotation;
+        let stale = !matches!(&self.dial_image, Some((s, r, _)) if *s == side_px && *r == rotation);
+        if stale {
+            let image = render_dial(&self.dial, side_px, rotation);
+            self.dial_image = Some((side_px, rotation, image));
+        }
+        let (_, _, image) = self.dial_image.as_ref().expect("just drawn");
+        let x = area.left + ((area.width() - side) / 2.0).floor();
+        let y = area.top + ((area.height() - side) / 2.0).floor();
+        frame.draw_pixmap(
+            x as i32,
+            y as i32,
+            image.as_ref(),
+            &self.fade(),
+            Transform::identity(),
+            None,
         );
     }
 
     /// Draws the heading line from the dial's center past the window's edge.
-    fn draw_pointer(&self, painter: &egui::Painter, center: Pos2) {
+    fn draw_pointer(&self, frame: &mut Pixmap, layout: Layout) {
+        let center = layout.center();
         let (sin, cos) = self.state.heading.to_radians().sin_cos();
-        let reach = painter.clip_rect().size().length();
-        let end = center + reach * vec2(sin, -cos);
-        painter.line_segment([center, end], Stroke::new(1.5, POINTER_COLOR));
+        let reach = (layout.width as f32).hypot(layout.height as f32);
+        let mut path = PathBuilder::new();
+        path.move_to(center.x, center.y);
+        path.line_to(center.x + reach * sin, center.y - reach * cos);
+        let Some(path) = path.finish() else { return };
+        let stroke = Stroke {
+            width: POINTER_WIDTH * layout.scale,
+            ..Stroke::default()
+        };
+        frame.stroke_path(
+            &path,
+            &paint(POINTER_COLOR),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
     }
 
     /// Draws the heading next to the center, on a white box so that it stays
     /// readable over any map.
-    fn draw_readout(&self, painter: &egui::Painter, area: Rect) {
-        let dial_size = area.size().min_elem();
-        let font = egui::FontId::proportional((dial_size / 24.0).max(12.0));
-        let layout = |text| painter.layout_no_wrap(text, font.clone(), POINTER_COLOR);
+    fn draw_readout(&self, frame: &mut Pixmap, layout: Layout) {
+        let area = layout.dial_area();
+        let dial_size = area.width().min(area.height());
+        let size = (dial_size / 24.0).max(12.0 * layout.scale);
 
         // Size the box for the widest label so it doesn't jitter as digits change.
-        let size = layout("000°".to_owned()).size() + vec2(font.size * 0.5, 0.0);
+        let width = self.bold.width("000°", size) + size * 0.5;
+        let height = self.bold.line_height(size);
 
         // Sit right of and above the center, or the opposite when the pointer is
         // in that quadrant.
         let gap = dial_size / 50.0;
-        let mut offset = vec2(gap + size.x / 2.0, -gap - size.y / 2.0);
+        let (mut dx, mut dy) = (gap + width / 2.0, -gap - height / 2.0);
         if self.state.heading < 90.0 {
-            offset = -offset;
+            (dx, dy) = (-dx, -dy);
         }
+        let center = area.center();
+        let (cx, cy) = (center.x + dx, center.y + dy);
+        let left = (cx - width / 2.0).round();
+        let top = (cy - height / 2.0).round();
+        let Some(rect) = Rect::from_xywh(left, top, width.round(), height.round()) else {
+            return;
+        };
+        let identity = Transform::identity();
+        frame.fill_rect(rect, &paint(WHITE), identity, None);
+        let border = Stroke {
+            width: layout.scale,
+            ..Stroke::default()
+        };
+        let outline = PathBuilder::from_rect(rect);
+        frame.stroke_path(&outline, &paint(BLACK), &border, identity, None);
 
-        let rect = Rect::from_center_size(area.center() + offset, size);
-        let border = Stroke::new(1.0, Color32::BLACK);
-        painter.rect(rect, 0.0, Color32::WHITE, border, egui::StrokeKind::Middle);
-        let label = layout(heading_label(self.state.bearing()));
-        let corner = rect.center() - label.size() / 2.0;
-        painter.galley(corner, label, POINTER_COLOR);
+        let label = heading_label(self.state.bearing());
+        let x = (cx - self.bold.width(&label, size) / 2.0).round();
+        let baseline = (cy + self.bold.cap_height(size) / 2.0).round();
+        if let Some(path) = self.bold.path(&label, size, x, baseline) {
+            frame.fill_path(
+                &path,
+                &paint(POINTER_COLOR),
+                FillRule::Winding,
+                identity,
+                None,
+            );
+        }
     }
 
     /// Draws the list of keys along the bottom of the window, faded like the
     /// dial.
-    fn draw_status_line(&mut self, painter: &egui::Painter, window: Rect) {
-        // Fill the window's bottom rows of physical pixels.
-        let scale = painter.ctx().pixels_per_point();
-        let bottom_right = (window.size() * scale).round();
-        let top = ((window.height() - status::HEIGHT) * scale).round();
-        let size = [
-            bottom_right.x as usize,
-            (bottom_right.y - top).max(1.0) as usize,
-        ];
-
-        let id = match &self.status_texture {
-            Some((texture, s)) if texture.resolution() == size && *s == scale => texture.id(),
-            _ => {
-                let pixmap = self.status.render(size[0] as u32, size[1] as u32, scale);
-                let image = egui::ColorImage::from_rgba_premultiplied(size, pixmap.data());
-                let options = egui::TextureOptions::NEAREST;
-                let texture = painter.ctx().load_texture("status", image, options);
-                self.status_texture.insert((texture, scale)).0.id()
-            }
-        };
-        let corner = window.min + vec2(0.0, top / scale);
-        painter.image(
-            id,
-            Rect::from_min_size(corner, vec2(size[0] as f32, size[1] as f32) / scale),
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            self.fade(),
+    fn draw_status_line(&mut self, frame: &mut Pixmap, layout: Layout) {
+        let area = layout.status_area();
+        let (width, height) = (area.width() as u32, area.height() as u32);
+        if width == 0 || height == 0 {
+            return;
+        }
+        let stale = !matches!(&self.status_image,
+            Some((w, h, s, _)) if *w == width && *h == height && *s == layout.scale);
+        if stale {
+            let image = self.status.render(width, height, layout.scale);
+            self.status_image = Some((width, height, layout.scale, image));
+        }
+        let (_, _, _, image) = self.status_image.as_ref().expect("just drawn");
+        frame.draw_pixmap(
+            area.left as i32,
+            area.top as i32,
+            image.as_ref(),
+            &self.fade(),
+            Transform::identity(),
+            None,
         );
     }
 
-    /// Returns the color that fades an image to the opacity the user chose.
-    fn fade(&self) -> Color32 {
-        Color32::WHITE.gamma_multiply(f32::from(self.state.opacity) / 100.0)
-    }
-}
-
-impl eframe::App for App {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4] // transparent
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Stay above other windows. Asking for this when creating the window does
-        // nothing on X11, because eframe keeps it hidden until the first frame is
-        // done. Wayland has no such request, so there it never has an effect.
-        match ui.ctx().cumulative_frame_nr() {
-            0 => ui.ctx().request_repaint(),
-            1 => ui
-                .ctx()
-                .send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop)),
-            _ => {}
+    /// Draws the title bar: the title, and a close button at the right.
+    fn draw_title_bar(&self, frame: &mut Pixmap, layout: Layout) {
+        let (Some(bar), Some(close)) = (layout.title_area(), layout.close_button()) else {
+            return;
+        };
+        let identity = Transform::identity();
+        if let Some(rect) = bar.rect() {
+            frame.fill_rect(rect, &paint(TITLE_BACKGROUND), identity, None);
         }
 
-        // The dial gets all of the window above the status line.
-        let window = ui.max_rect();
-        let area = window.with_max_y(window.bottom() - status::HEIGHT);
-        let center = area.center();
+        let size = TITLE_FONT_SIZE * layout.scale;
+        let x = layout.pixels(TITLE_MARGIN);
+        let baseline = ((bar.height() + self.medium.cap_height(size)) / 2.0).round();
+        if let Some(path) = self.medium.path(TITLE, size, x, baseline) {
+            frame.fill_path(&path, &paint(TITLE_TEXT), FillRule::Winding, identity, None);
+        }
 
-        let (events, pointer) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos()));
-        for event in &events {
-            if let Some(command) = self.state.handle(event, center) {
-                ui.ctx().send_viewport_cmd(command);
+        let cross_color = if self.close_hot {
+            if let Some(rect) = close.rect() {
+                frame.fill_rect(rect, &paint(CLOSE_HOT), identity, None);
             }
+            WHITE
+        } else {
+            TITLE_TEXT
+        };
+        let center = close.center();
+        let half = layout.pixels(CLOSE_CROSS) / 2.0;
+        let mut cross = PathBuilder::new();
+        cross.move_to(center.x - half, center.y - half);
+        cross.line_to(center.x + half, center.y + half);
+        cross.move_to(center.x + half, center.y - half);
+        cross.line_to(center.x - half, center.y + half);
+        if let Some(cross) = cross.finish() {
+            let stroke = Stroke {
+                width: layout.scale,
+                ..Stroke::default()
+            };
+            frame.stroke_path(&cross, &paint(cross_color), &stroke, identity, None);
         }
-        // Unfreezing and resizing change the heading without the pointer moving.
-        if let Some(pos) = pointer {
-            self.state.point_at(pos, center);
-        }
-
-        let painter = ui.painter();
-        self.draw_dial(painter, area);
-        if self.state.shows_heading() {
-            self.draw_pointer(painter, center);
-            self.draw_readout(painter, area);
-        }
-        self.draw_status_line(painter, window);
     }
 }
 
-fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Screen Protractor")
-            .with_app_id("protractor")
-            .with_icon(egui::IconData::default()) // instead of egui's logo
-            .with_inner_size([INITIAL_SIZE, INITIAL_SIZE + status::HEIGHT])
-            .with_min_inner_size([MIN_SIZE, MIN_SIZE + status::HEIGHT])
-            .with_transparent(true),
-        dithering: false,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "protractor",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)?))),
-    )
+/// Returns an antialiased paint of one color.
+fn paint(color: ColorU8) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color.red(), color.green(), color.blue(), color.alpha());
+    paint
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let app = App::new(cfg!(windows))?;
+    #[cfg(windows)]
+    win::run(app)?;
+    #[cfg(not(windows))]
+    gui::run(app)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const CENTER: Pos2 = pos2(100.0, 100.0);
+    const CENTER: Point = point(100.0, 100.0);
 
-    fn key(key: Key, repeat: bool) -> Event {
-        Event::Key {
-            key,
-            physical_key: None,
+    fn key(key: Key, repeat: bool) -> Input {
+        Input::Key { key, repeat }
+    }
+
+    fn click(pos: Point) -> Input {
+        Input::Button {
+            button: Button::Primary,
             pressed: true,
-            repeat,
-            modifiers: egui::Modifiers::NONE,
+            pos,
         }
     }
 
-    fn click(pos: Pos2) -> Event {
-        Event::PointerButton {
+    fn right(pos: Point, pressed: bool) -> Input {
+        Input::Button {
+            button: Button::Secondary,
+            pressed,
             pos,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
         }
     }
 
@@ -418,7 +688,7 @@ mod tests {
             (-1.0, -1.0, 315.0),
         ];
         for (x, y, want) in tests {
-            let got = heading(vec2(x, y));
+            let got = heading(point(x, y), point(0.0, 0.0));
             assert!((got - want).abs() < 1e-4, "({x}, {y}): {got}, want {want}");
         }
     }
@@ -441,63 +711,54 @@ mod tests {
     fn opacity_stays_in_range_and_resets() {
         let mut state = State::default();
         for _ in 0..20 {
-            state.handle(&key(Key::Minus, true), CENTER);
+            state.handle(key(Key::Minus, true), CENTER);
         }
         assert_eq!(state.opacity, MIN_OPACITY);
         for _ in 0..20 {
-            state.handle(&key(Key::Equals, true), CENTER);
+            state.handle(key(Key::Plus, true), CENTER);
         }
         assert_eq!(state.opacity, MAX_OPACITY);
-        state.handle(&key(Key::Num0, false), CENTER);
+        state.handle(key(Key::Zero, false), CENTER);
         assert_eq!(state.opacity, DEFAULT_OPACITY);
     }
 
     #[test]
     fn clicking_freezes_the_heading() {
         let mut state = State::default();
-        let (east, south) = (pos2(150.0, 100.0), pos2(100.0, 150.0));
+        let (east, south) = (point(150.0, 100.0), point(100.0, 150.0));
         // All in one frame: the line has to stop where the click was.
-        for event in [
-            Event::PointerMoved(east),
+        for input in [
+            Input::PointerMoved(east),
             click(east),
-            Event::PointerMoved(south),
+            Input::PointerMoved(south),
         ] {
-            state.handle(&event, CENTER);
+            state.handle(input, CENTER);
         }
         assert_eq!(state.heading, 90.0);
-        state.handle(&click(south), CENTER);
+        state.handle(click(south), CENTER);
         state.point_at(south, CENTER);
         assert_eq!(state.heading, 180.0);
-    }
-
-    fn right(pos: Pos2, pressed: bool) -> Event {
-        Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Secondary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        }
     }
 
     #[test]
     fn right_drag_turns_the_dial() {
         let mut state = State::default();
-        let (north, east, south) = (pos2(100.0, 50.0), pos2(150.0, 100.0), pos2(100.0, 150.0));
-        state.handle(&Event::PointerMoved(east), CENTER);
+        let (north, east, south) = (point(100.0, 50.0), point(150.0, 100.0), point(100.0, 150.0));
+        state.handle(Input::PointerMoved(east), CENTER);
         // Grab the dial anywhere and drag it a quarter turn clockwise, past north.
-        let west = pos2(50.0, 100.0);
-        state.handle(&right(west, true), CENTER);
+        let west = point(50.0, 100.0);
+        state.handle(right(west, true), CENTER);
         assert!(
             !state.shows_heading(),
             "the line hides while the dial turns"
         );
-        state.handle(&Event::PointerMoved(north), CENTER);
+        state.handle(Input::PointerMoved(north), CENTER);
         assert_eq!(state.rotation, 90.0);
         assert_eq!(
             state.heading, 90.0,
             "the hidden line doesn't follow the pointer"
         );
-        state.handle(&right(north, false), CENTER);
+        state.handle(right(north, false), CENTER);
         assert!(state.shows_heading());
 
         // The line follows the pointer again, and reads off the turned dial.
@@ -505,10 +766,10 @@ mod tests {
         assert_eq!(state.bearing(), 90.0);
 
         // A frozen line stays put and shows while the dial turns under it.
-        state.handle(&click(south), CENTER);
-        state.handle(&right(east, true), CENTER);
+        state.handle(click(south), CENTER);
+        state.handle(right(east, true), CENTER);
         for (pos, bearing) in [(south, 0.0), (west, 270.0)] {
-            state.handle(&Event::PointerMoved(pos), CENTER);
+            state.handle(Input::PointerMoved(pos), CENTER);
             assert!(state.shows_heading());
             assert_eq!(state.heading, 180.0);
             assert_eq!(state.bearing(), bearing);
@@ -518,10 +779,10 @@ mod tests {
     #[test]
     fn n_turns_north_back_up() {
         let mut state = State::default();
-        state.handle(&right(pos2(150.0, 100.0), true), CENTER);
-        state.handle(&Event::PointerMoved(pos2(100.0, 150.0)), CENTER);
+        state.handle(right(point(150.0, 100.0), true), CENTER);
+        state.handle(Input::PointerMoved(point(100.0, 150.0)), CENTER);
         assert_eq!(state.rotation, 90.0);
-        state.handle(&key(Key::N, false), CENTER);
+        state.handle(key(Key::N, false), CENTER);
         assert_eq!(state.rotation, 0.0);
         assert!(state.shows_heading(), "N also ends the drag");
     }
@@ -529,9 +790,9 @@ mod tests {
     #[test]
     fn losing_focus_ends_the_drag() {
         let mut state = State::default();
-        state.handle(&right(pos2(150.0, 100.0), true), CENTER);
-        state.handle(&Event::WindowFocused(false), CENTER);
-        state.handle(&Event::PointerMoved(pos2(100.0, 150.0)), CENTER);
+        state.handle(right(point(150.0, 100.0), true), CENTER);
+        state.handle(Input::FocusLost, CENTER);
+        state.handle(Input::PointerMoved(point(100.0, 150.0)), CENTER);
         assert_eq!(state.rotation, 0.0);
         assert_eq!(state.heading, 180.0);
     }
@@ -540,8 +801,8 @@ mod tests {
     fn toggles_ignore_key_repeat() {
         let mut state = State::default();
         for repeat in [false, true, true] {
-            state.handle(&key(Key::S, repeat), CENTER);
-            state.handle(&key(Key::D, repeat), CENTER);
+            state.handle(key(Key::S, repeat), CENTER);
+            state.handle(key(Key::D, repeat), CENTER);
         }
         assert!(state.frozen);
         assert!(!state.decorated);
@@ -590,7 +851,7 @@ mod tests {
         let size = 500;
         let upright = render_dial(&tree, size, 0.0);
         let turned = render_dial(&tree, size, 90.0);
-        let alpha = |pixmap: &tiny_skia::Pixmap, x, y| pixmap.pixel(x, y).unwrap().alpha();
+        let alpha = |pixmap: &Pixmap, x, y| pixmap.pixel(x, y).unwrap().alpha();
         // Counts the pixels of `turned` that differ a lot from `upright` rotated by
         // `f`.
         let differ = |f: &dyn Fn(u32, u32) -> (u32, u32)| {
@@ -608,5 +869,63 @@ mod tests {
             clockwise * 20 < counterclockwise,
             "{clockwise} pixels differ from a clockwise turn, {counterclockwise} from counterclockwise"
         );
+    }
+
+    fn pixel(frame: &Pixmap, x: f32, y: f32) -> resvg::tiny_skia::PremultipliedColorU8 {
+        frame.pixel(x as u32, y as u32).unwrap()
+    }
+
+    /// Checks the frame's parts: a faded dial, the line and readout at full
+    /// strength, and the title bar only where asked for.
+    #[test]
+    fn frame_has_its_parts() {
+        let mut app = App::new(true).unwrap();
+        let layout = app.layout(700, 760, 1.0);
+        assert!(layout.title_bar);
+        let center = layout.center();
+        // Point northeast, clear of the crosshair: the readout goes below the
+        // center, to the left.
+        app.point_at(point(center.x + 100.0, center.y - 100.0), layout);
+        let frame = app.render(layout).unwrap().clone();
+
+        // The crosshair is solid in the dial, faded to half.
+        let alpha = pixel(&frame, center.x, center.y + 140.0).alpha();
+        assert!((100..=135).contains(&alpha), "dial alpha {alpha}");
+        // The heading line is red, at full strength apart from antialiasing.
+        let line = pixel(&frame, center.x + 42.0, center.y - 42.0);
+        assert!(
+            line.alpha() > 100 && line.red() > 100 && line.green() < 60,
+            "line {line:?}"
+        );
+        // The readout's box is solid.
+        let readout = pixel(&frame, center.x - 30.0, center.y + 25.0);
+        assert_eq!(readout.alpha(), 255);
+        // The title bar is solid, and the corner below it clear.
+        assert_eq!(pixel(&frame, 5.0, 5.0).alpha(), 255);
+        assert_eq!(pixel(&frame, 2.0, 40.0).alpha(), 0);
+        assert!(app.render(layout).is_none(), "nothing changed");
+
+        // Without decorations there is no title bar.
+        app.handle(key(Key::D, false), layout);
+        let layout = app.layout(700, 760, 1.0);
+        assert!(!layout.title_bar);
+        let frame = app.render(layout).unwrap();
+        assert_eq!(pixel(frame, 5.0, 5.0).alpha(), 0);
+    }
+
+    #[test]
+    fn layout_splits_the_window() {
+        let app = App::new(true).unwrap();
+        let layout = app.layout(400, 452, 2.0);
+        assert_eq!(layout.title_bar_height(), 60.0);
+        assert_eq!(layout.status_area().top, 452.0 - 44.0);
+        assert_eq!(layout.center(), point(200.0, (60.0 + 408.0) / 2.0));
+        let close = layout.close_button().unwrap();
+        assert_eq!(
+            (close.left, close.right, close.bottom),
+            (308.0, 400.0, 60.0)
+        );
+        assert!(close.contains(point(390.0, 10.0)));
+        assert!(!close.contains(point(390.0, 70.0)));
     }
 }
