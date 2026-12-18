@@ -42,8 +42,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::{
-    App, Button, Command, INITIAL_SIZE, Input, Key, Layout, MIN_SIZE, Point, TITLE, TITLE_HEIGHT,
-    point, status,
+    App, BORDER, Button, Command, INITIAL_SIZE, Input, Key, Layout, MIN_SIZE, Point, TITLE,
+    TITLE_HEIGHT, point, status,
 };
 
 /// windows-sys has this only with the `Win32_UI_Controls` feature.
@@ -194,8 +194,9 @@ impl Window {
     /// Returns the window's size in pixels for a dial of `size` points.
     fn size_for(&self, size: f32) -> (i32, i32) {
         let layout = self.layout();
-        let width = layout.pixels(size);
-        let height = layout.pixels(size + status::HEIGHT) + layout.title_bar_height();
+        let border = layout.border();
+        let width = layout.pixels(size) + 2.0 * border;
+        let height = layout.pixels(size + status::HEIGHT) + layout.title_bar_height() + border;
         (width as i32, height as i32)
     }
 
@@ -258,12 +259,17 @@ impl Window {
         let action = match self.app.handle(input, layout)? {
             Command::Close => Action::Close,
             Command::Decorations(on) => {
-                // Grow or shrink the window by the title bar at the top, so the
-                // dial stays where it is on the screen.
-                let bar = layout.pixels(TITLE_HEIGHT) as i32;
-                let bar = if on { bar } else { -bar };
+                // Grow or shrink the window by the title bar at the top and the
+                // border on the other sides, so the dial stays where it is on the
+                // screen.
+                let sign = if on { 1 } else { -1 };
+                let bar = sign * layout.pixels(TITLE_HEIGHT) as i32;
+                let border = sign * layout.pixels(BORDER) as i32;
                 let mut rect = window_rect(self.hwnd);
                 rect.top -= bar;
+                rect.left -= border;
+                rect.right += border;
+                rect.bottom += border;
                 Action::Place(rect)
             }
         };

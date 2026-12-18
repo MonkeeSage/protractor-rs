@@ -52,6 +52,10 @@ const CLOSE_CROSS: f32 = 10.0;
 const TITLE_BACKGROUND: ColorU8 = rgb(243, 243, 243);
 const TITLE_TEXT: ColorU8 = rgb(30, 30, 30);
 const CLOSE_HOT: ColorU8 = rgb(196, 43, 28);
+/// The border drawn with the title bar, on the other sides, so that the
+/// window's edges can be found. Width in points.
+const BORDER: f32 = 2.0;
+const BORDER_COLOR: ColorU8 = WHITE;
 
 const WHITE: ColorU8 = rgb(255, 255, 255);
 const BLACK: ColorU8 = rgb(0, 0, 0);
@@ -321,6 +325,15 @@ impl Layout {
         }
     }
 
+    /// Width of the border on the sides and bottom, if there is one.
+    pub fn border(&self) -> f32 {
+        if self.title_bar {
+            self.pixels(BORDER)
+        } else {
+            0.0
+        }
+    }
+
     /// The title bar, if there is one.
     pub fn title_area(&self) -> Option<Area> {
         self.title_bar.then(|| Area {
@@ -341,23 +354,24 @@ impl Layout {
 
     /// The strip along the bottom with the list of keys.
     fn status_area(&self) -> Area {
-        let height = self.height as f32;
+        let border = self.border();
+        let bottom = self.height as f32 - border;
         Area {
-            left: 0.0,
-            top: (height - self.pixels(status::HEIGHT)).max(self.title_bar_height()),
-            right: self.width as f32,
-            bottom: height,
+            left: border,
+            top: (bottom - self.pixels(status::HEIGHT)).max(self.title_bar_height()),
+            right: self.width as f32 - border,
+            bottom,
         }
     }
 
-    /// Everything between the title bar and the status line, which the dial
-    /// gets.
+    /// Everything between the title bar, border and status line, which the
+    /// dial gets.
     fn dial_area(&self) -> Area {
+        let status = self.status_area();
         Area {
-            left: 0.0,
             top: self.title_bar_height(),
-            right: self.width as f32,
-            bottom: self.status_area().top,
+            bottom: status.top,
+            ..status
         }
     }
 
@@ -591,12 +605,23 @@ impl App {
         );
     }
 
-    /// Draws the title bar: the title, and a close button at the right.
+    /// Draws the title bar, with the title and a close button at the right, and
+    /// the border on the other sides.
     fn draw_title_bar(&self, frame: &mut Pixmap, layout: Layout) {
         let (Some(bar), Some(close)) = (layout.title_area(), layout.close_button()) else {
             return;
         };
         let identity = Transform::identity();
+        let (width, height, border) = (layout.width as f32, layout.height as f32, layout.border());
+        for (left, top, right, bottom) in [
+            (0.0, bar.bottom, border, height),
+            (width - border, bar.bottom, width, height),
+            (0.0, height - border, width, height),
+        ] {
+            if let Some(rect) = Rect::from_ltrb(left, top, right, bottom) {
+                frame.fill_rect(rect, &paint(BORDER_COLOR), identity, None);
+            }
+        }
         if let Some(rect) = bar.rect() {
             frame.fill_rect(rect, &paint(TITLE_BACKGROUND), identity, None);
         }
@@ -902,7 +927,11 @@ mod tests {
         assert_eq!(readout.alpha(), 255);
         // The title bar is solid, and the corner below it clear.
         assert_eq!(pixel(&frame, 5.0, 5.0).alpha(), 255);
-        assert_eq!(pixel(&frame, 2.0, 40.0).alpha(), 0);
+        // The border is solid, and the dial's corner next to it clear.
+        assert_eq!(pixel(&frame, 1.0, 40.0).alpha(), 255);
+        assert_eq!(pixel(&frame, 698.0, 400.0).alpha(), 255);
+        assert_eq!(pixel(&frame, 350.0, 759.0).alpha(), 255);
+        assert_eq!(pixel(&frame, 10.0, 40.0).alpha(), 0);
         assert!(app.render(layout).is_none(), "nothing changed");
 
         // Without decorations there is no title bar.
@@ -911,6 +940,7 @@ mod tests {
         assert!(!layout.title_bar);
         let frame = app.render(layout).unwrap();
         assert_eq!(pixel(frame, 5.0, 5.0).alpha(), 0);
+        assert_eq!(pixel(frame, 1.0, 100.0).alpha(), 0, "no border either");
     }
 
     #[test]
@@ -918,8 +948,13 @@ mod tests {
         let app = App::new(true).unwrap();
         let layout = app.layout(400, 452, 2.0);
         assert_eq!(layout.title_bar_height(), 60.0);
-        assert_eq!(layout.status_area().top, 452.0 - 44.0);
-        assert_eq!(layout.center(), point(200.0, (60.0 + 408.0) / 2.0));
+        assert_eq!(layout.border(), 4.0);
+        let status = layout.status_area();
+        assert_eq!(
+            (status.left, status.top, status.right, status.bottom),
+            (4.0, 452.0 - 4.0 - 44.0, 396.0, 448.0)
+        );
+        assert_eq!(layout.center(), point(200.0, (60.0 + 404.0) / 2.0));
         let close = layout.close_button().unwrap();
         assert_eq!(
             (close.left, close.right, close.bottom),
